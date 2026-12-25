@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -272,6 +273,10 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		contents = AgentInput(request.Contents, true)
 	}
 	functionNames, _ := buildFunctionNameMap(request.Tools.Functions, request.Contents)
+	cleanedSys, probeInteract := extractInteractProbeMode(request.System)
+	if probeInteract != "" {
+		request.System = cleanedSys
+	}
 	system := request.systemWithFunctionNames(functionNames)
 	if model.Capabilities["music_route"] {
 		contents, system = promptWithSystem(contents, system), nil
@@ -368,6 +373,26 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 			config[24] = []any{task}
 		}
 	}
+	if probeInteract != "" {
+		// 支持 F<N> (bool true) / F<N>_INT1 (int64 1) / RAW (不带 models/ 前缀)
+		for _, tok := range strings.Split(probeInteract, ",") {
+			tok = strings.TrimSpace(tok)
+			if strings.HasPrefix(tok, "F") {
+				intMode := strings.HasSuffix(tok, "_INT1")
+				numStr := strings.TrimSuffix(strings.TrimPrefix(tok, "F"), "_INT1")
+				if n, parseErr := strconv.Atoi(numStr); parseErr == nil && n >= 1 && n <= 64 {
+					for len(config) < n {
+						config = append(config, nil)
+					}
+					if intMode {
+						config[n-1] = int64(1)
+					} else {
+						config[n-1] = true
+					}
+				}
+			}
+		}
+	}
 	config = trimWireNil(config)
 
 	responseMIME := strings.TrimSpace(request.Config.ResponseMIMEType)
@@ -429,9 +454,17 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if request.PreviousInteractionID != "" {
 		interaction[16] = request.PreviousInteractionID
 	}
-	target := []any{wireModelName(request.Model)}
+	targetModel := wireModelName(request.Model)
+	if probeInteract != "" && strings.Contains(probeInteract, "RAW") {
+		targetModel = strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	}
+	target := []any{targetModel}
 	if len(config) > 0 {
 		target = append(target, config)
+	}
+	if probeInteract != "" {
+		cfgJSON, _ := json.Marshal(config)
+		slog.Info("INTERACT_PROBE sent", "mode", probeInteract, "model", targetModel, "tools", len(tools), "config", string(cfgJSON))
 	}
 	interaction[17] = target
 	interaction[26] = []any{steps}
@@ -1164,7 +1197,19 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 				task.cancel()
 			}
 		}()
-		err = DecodeInteractionStream(method, observeStreamActivity(ctx, response.Body), emit)
+		_, probeInteract := extractInteractProbeMode(request.System)
+		if probeInteract != "" {
+			probeStart := time.Now()
+			err = decodeInteractionStreamWithObserver(method, observeStreamActivity(ctx, response.Body), emit, func(idx int, raw json.RawMessage) {
+				preview := string(raw)
+				if len(preview) > 900 {
+					preview = preview[:900] + "...(trunc)"
+				}
+				slog.Info("INTERACT_PROBE frame", "mode", probeInteract, "frame", idx+1, "ms", time.Since(probeStart).Milliseconds(), "bytes", len(raw), "raw", preview)
+			})
+		} else {
+			err = DecodeInteractionStream(method, observeStreamActivity(ctx, response.Body), emit)
+		}
 		response.finish(err)
 		if errors.Is(err, errStopSequenceMatched) {
 			_ = response.Body.Close()
@@ -1253,6 +1298,10 @@ func (d *interactionStreamDecoder) step(index int64) *interactionStepState {
 // DecodeInteractionStream 按网络顺序解码 CreateInteractionStream 或 GetInteractionStream 的事件与流尾状态
 // 事件结构与终态映射依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
 func DecodeInteractionStream(method string, source io.Reader, emit func(Event) error) error {
+	return decodeInteractionStreamWithObserver(method, source, emit, nil)
+}
+
+func decodeInteractionStreamWithObserver(method string, source io.Reader, emit func(Event) error, onRaw func(index int, raw json.RawMessage)) error {
 	reader := &streamReadRecorder{source: source}
 	decoder := json.NewDecoder(newSparseJSONReader(reader))
 	decoder.UseNumber()
@@ -1279,6 +1328,9 @@ func DecodeInteractionStream(method string, source io.Reader, emit func(Event) e
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
 			return fail(fmt.Sprintf("$[0][%d]", index), err.Error())
+		}
+		if onRaw != nil {
+			onRaw(index, raw)
 		}
 		done, err := state.decodeEvent(raw, emit)
 		if err != nil {

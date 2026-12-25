@@ -17,12 +17,13 @@ import (
 )
 
 const wire13ProbePrefix = "__PROBE_WIRE13_MODE="
+const interactProbePrefix = "__PROBE_INTERACT="
 
-func extractWire13ProbeMode(system []string) ([]string, string) {
+func extractSystemProbeMarker(system []string, prefix string) ([]string, string) {
 	mode := ""
 	var cleaned []string
 	for _, s := range system {
-		idx := strings.Index(s, wire13ProbePrefix)
+		idx := strings.Index(s, prefix)
 		if idx < 0 {
 			if cleaned != nil {
 				cleaned = append(cleaned, s)
@@ -38,7 +39,7 @@ func extractWire13ProbeMode(system []string) ([]string, string) {
 				cleaned = append(cleaned, prev)
 			}
 		}
-		rest := s[idx+len(wire13ProbePrefix):]
+		rest := s[idx+len(prefix):]
 		end := strings.Index(rest, "__")
 		if end > 0 {
 			mode = strings.TrimSpace(rest[:end])
@@ -52,6 +53,14 @@ func extractWire13ProbeMode(system []string) ([]string, string) {
 		return system, ""
 	}
 	return cleaned, mode
+}
+
+func extractWire13ProbeMode(system []string) ([]string, string) {
+	return extractSystemProbeMarker(system, wire13ProbePrefix)
+}
+
+func extractInteractProbeMode(system []string) ([]string, string) {
+	return extractSystemProbeMarker(system, interactProbePrefix)
 }
 
 func buildWire13ProbeToolConfig(mode string, retrieval []any, serverSideTools bool) []any {
@@ -941,6 +950,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		route = lease.routeFor(route)
 		entry.defaults.InteractionStream, entry.defaults.InteractionTask = route.IsStream(), route.IsTask()
 		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = route.IsAgent(), route.IsModel()
+	}
+	if _, probeInteract := extractInteractProbeMode(request.System); probeInteract != "" {
+		route = ResolveInteractionRouting(2, false)
+		entry.defaults.InteractionStream, entry.defaults.InteractionTask = true, false
+		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = false, true
 	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
