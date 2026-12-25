@@ -1,0 +1,79 @@
+name: Custom Linux ARM64 Build
+
+on:
+  push:
+    branches: ['custom-pg-probe']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/web-build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frontend
+          path: internal/webui/dist
+          retention-days: 1
+
+  build-linux-arm64:
+    needs: web
+    runs-on: ubuntu-24.04
+    env:
+      CGO_ENABLED: '1'
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/.cache/zig
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: frontend
+          path: internal/webui/dist
+      - uses: actions/setup-go@v7
+        id: go
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/zig
+          key: custom-go-linux-arm64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            custom-go-linux-arm64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            custom-go-linux-arm64-${{ steps.go.outputs.go-version }}-
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: ./.github/actions/static-libraries
+        with:
+          target: linux-arm64
+      - name: Build linux-arm64 static binary
+        shell: bash
+        env:
+          GOARCH: arm64
+          CC: zig cc -target aarch64-linux-musl
+          CXX: zig c++ -target aarch64-linux-musl
+        run: |
+          GOOS=linux go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' -X github.com/Mag1cFall/AIStudio2API/internal/app.version=v0.4.2-custom" -o bin/aistudio2api ./cmd/aistudio2api
+          ls -lh bin/aistudio2api
+      - uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/zig
+          key: custom-go-linux-arm64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aistudio2api-linux-arm64
+          path: bin/aistudio2api
+          retention-days: 3

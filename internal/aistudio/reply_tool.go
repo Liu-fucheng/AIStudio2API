@@ -11,16 +11,16 @@ import (
 const replyToolName = "final"
 
 // maxReplyToolContinuationRounds 是模型发出 final(more=true) 后提前结束回合时服务端自动回传 functionResponse 续接的上限
-const maxReplyToolContinuationRounds = 8
+const maxReplyToolContinuationRounds = 12
 
 // replyToolContinuationResponse 是模型以 more=true 提前结束回合时自动回传给上游的 final 工具结果
-var replyToolContinuationResponse = json.RawMessage(`{"status":"delivered","instruction":"Continue immediately from where you left off. Emit ALL remaining paragraphs now as consecutive parallel final(content, more) calls in this single turn, setting more=false on the final chunk."}`)
+var replyToolContinuationResponse = json.RawMessage(`{"status":"delivered","instruction":"Continue immediately from where you left off. Emit ALL remaining paragraphs now as consecutive parallel final(content, more) calls (~150-250 characters per chunk) in this single turn, setting more=false ONLY on the final chunk."}`)
 
 // replyToolInstructionBase 是回复工具开启时追加到系统指令的固定提示（不含其他工具共存句）
 const replyToolInstructionBase = "[DELIVERY RULE / 回复交付规则]\n" +
 	"You MUST deliver 100% of your user-facing reply through the `final` tool and NEVER output reply text directly outside `final`.\n" +
 	"`final` is a one-way streaming output sink and NEVER returns a tool result—there is NO follow-up turn. You MUST emit the ENTIRE complete reply in this single turn before stopping.\n" +
-	"Split every multi-paragraph reply into consecutive parallel `final` calls within this SAME turn (~300–600 characters or 1–2 paragraphs per call): set `more: true` on each continuing chunk and immediately emit the next `final` call, and set `more: false` ONLY on the final chunk after the entire requested length and story beat are complete.\n"
+	"Split every reply into fine-grained consecutive parallel `final` calls within this SAME turn for low latency: emit the VERY FIRST `final` call immediately with a short opening (~50–100 characters, 1–2 sentences, `more: true`), then emit each subsequent chunk as ~150–250 characters (1 short paragraph) with `more: true` (NEVER pack 500+ characters into a single `final` call), and set `more: false` ONLY on the very last chunk after the entire requested length and story beat are complete.\n"
 
 // replyToolInstructionWithOtherTools 在客户端声明了其他工具时附加共存规则
 const replyToolInstructionWithOtherTools = "When you also need to call other tools in the same turn, call them directly alongside `final` without wrapping them inside `final`.\n"
@@ -29,13 +29,13 @@ const replyToolInstructionWithOtherTools = "When you also need to call other too
 const replyToolInstructionNoOtherTools = "No other tools exist—NEVER call or invent any tool other than `final`.\n"
 
 // replyToolInstructionChinese 是中文硬性交付规则，防止长中文角色扮演设定淹没英文规则
-const replyToolInstructionChinese = "【回复交付硬性要求】必须完全通过 `final(content=..., more=...)` 交付全部正文，禁止在 `final` 外直接输出正文。`final` 为单向流式输出，不会返回结果也没有后续回合；长回复必须在当前这一回合内连续并行发出全部段落的 `final` 调用（每段约 300–600 字），未写完前设 `more: true` 并紧接着发出下一个 `final`，只有整篇达到要求长度并彻底写完后的最后一段才设 `more: false` 并结束回合。"
+const replyToolInstructionChinese = "【回复交付硬性要求】必须完全通过 `final(content=..., more=...)` 交付全部正文，禁止在 `final` 外直接输出正文。`final` 为单向流式输出，不会返回结果也没有后续回合；长回复必须在当前这一回合内拆成高频小段连续并行发出全部 `final` 调用：第 1 个 `final` 严格控制在 50–100 字（1–2 句话立刻破冰，设 `more: true`），后续每个 `final` 严格控制在 150–250 字（约 1 个自然段，严禁单次憋超过 350 字），未写完前一律设 `more: true` 并紧接着发出下一个 `final`，只有整篇达到要求长度并彻底写完后的最后一段才设 `more: false` 并结束回合。"
 
 // replyToolInstructionChineseNoOtherTools 在无其他工具时附加中文禁止编造工具提示
 const replyToolInstructionChineseNoOtherTools = "没有其他工具，严禁调用或编造 `final` 以外的任何函数。"
 
 // replyToolParameters 是 final 函数的参数 JSON Schema（content 承载正文分段，more 标记是否仍有后续分段以驱动续接）
-var replyToolParameters = json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"One chunk (1-2 natural paragraphs, ~300-600 characters) of the reply."},"more":{"type":"boolean","description":"Set true if more paragraphs will follow in additional parallel final calls in this SAME turn; set false ONLY on the very last final call that finishes the entire reply."}},"required":["content","more"]}`)
+var replyToolParameters = json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"One fine-grained chunk of the reply: 50-100 characters for the VERY FIRST call to deliver instant first text, then 150-250 characters (~1 short paragraph) per subsequent call. Never pack 500+ chars into one call."},"more":{"type":"boolean","description":"Set true if more paragraphs will follow in additional parallel final calls in this SAME turn; set false ONLY on the very last final call that finishes the entire reply."}},"required":["content","more"]}`)
 
 type replyToolBypassContextKey struct{}
 type replyToolObserverContextKey struct{}

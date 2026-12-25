@@ -7,12 +7,79 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const wire13ProbePrefix = "__PROBE_WIRE13_MODE="
+
+func extractWire13ProbeMode(system []string) ([]string, string) {
+	mode := ""
+	var cleaned []string
+	for _, s := range system {
+		idx := strings.Index(s, wire13ProbePrefix)
+		if idx < 0 {
+			if cleaned != nil {
+				cleaned = append(cleaned, s)
+			}
+			continue
+		}
+		if cleaned == nil {
+			cleaned = make([]string, 0, len(system))
+			for _, prev := range system {
+				if prev == s {
+					break
+				}
+				cleaned = append(cleaned, prev)
+			}
+		}
+		rest := s[idx+len(wire13ProbePrefix):]
+		end := strings.Index(rest, "__")
+		if end > 0 {
+			mode = strings.TrimSpace(rest[:end])
+			stripped := strings.TrimSpace(s[:idx] + rest[end+2:])
+			if stripped != "" {
+				cleaned = append(cleaned, stripped)
+			}
+		}
+	}
+	if cleaned == nil {
+		return system, ""
+	}
+	return cleaned, mode
+}
+
+func buildWire13ProbeToolConfig(mode string, retrieval []any, serverSideTools bool) []any {
+	var fcc []any
+	switch mode {
+	case "FC_ANY_NOSTREAM":
+		fcc = []any{int64(2), []string{"final"}}
+	case "FC_ANY_STREAM":
+		fcc = []any{int64(2), []string{"final"}, nil, true}
+	case "FC_ANY_STREAM_F3":
+		fcc = []any{int64(2), []string{"final"}, true}
+	case "FC_AUTO_STREAM":
+		fcc = []any{int64(1), nil, nil, true}
+	case "FC_AT_FIELD4_STREAM":
+		tc := []any{retrieval, nil, nil, []any{int64(2), []string{"final"}, nil, true}}
+		if serverSideTools {
+			tc[2] = true
+		}
+		return tc
+	default:
+		return nil
+	}
+	tc := []any{retrieval, fcc}
+	if serverSideTools {
+		tc = append(tc, true)
+	}
+	return tc
+}
 
 var errStopSequenceMatched = errors.New("stop sequence matched")
 
@@ -59,6 +126,10 @@ func encodeGenerateContentPrepared(request GenerateRequest, defaults GenerationD
 // idx 10 非续写标志(1)、11 turnToken、13 toolConfig、16 continuationToken
 // 依据见 docs/protocol.md「4. ListModels、CountTokens 与 GenerateContent 请求」
 func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaults, runtime RequestContext) ([]any, error) {
+	cleanedSystem, probeMode := extractWire13ProbeMode(request.System)
+	if probeMode != "" {
+		request.System = cleanedSystem
+	}
 	functionNames, _ := buildFunctionNameMap(request.Tools.Functions, request.Contents)
 	tools, explicitTools, err := encodeRequestedToolsWithNames(request.Tools, functionNames)
 	if err != nil {
@@ -97,11 +168,12 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 		}
 		retrieval = encodeRetrievalConfig(request.Tools.ToolConfig.Retrieval, timezone)
 	}
+	probeToolConfig := buildWire13ProbeToolConfig(probeMode, retrieval, serverSideTools)
 	length := 11
 	if request.turnToken != "" {
 		length = 12
 	}
-	if retrieval != nil || serverSideTools {
+	if retrieval != nil || serverSideTools || probeToolConfig != nil {
 		length = 14
 	}
 	if request.continuationToken != "" {
@@ -130,7 +202,12 @@ func buildGenerateContentWire(request GenerateRequest, defaults GenerationDefaul
 	if request.turnToken != "" {
 		wire[11] = request.turnToken
 	}
-	if retrieval != nil || serverSideTools {
+	if probeToolConfig != nil {
+		wire[13] = probeToolConfig
+		if rawTC, mErr := json.Marshal(probeToolConfig); mErr == nil {
+			slog.Info("WIRE13_PROBE injected", "mode", probeMode, "model", request.Model, "wire13", string(rawTC))
+		}
+	} else if retrieval != nil || serverSideTools {
 		toolConfig := []any{retrieval}
 		if serverSideTools {
 			// 客户端要求或内置工具与函数调用同时使用时开启 include_server_side_tool_invocations
@@ -1506,9 +1583,36 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 				return emit(event)
 			}
 		}
-		if err := DecodeGenerateStream(source, decoder, forward); err != nil {
-			finishRound(err)
-			return err
+		_, probeMode := extractWire13ProbeMode(request.System)
+		streamErr := error(nil)
+		if probeMode != "" {
+			probeStart := time.Now()
+			frameIdx := 0
+			streamErr = decodeGenerateItems(source, func(raw json.RawMessage) error {
+				frameIdx++
+				preview := string(raw)
+				if len(preview) > 900 {
+					preview = preview[:900] + "...(trunc)"
+				}
+				slog.Info("WIRE13_PROBE frame", "mode", probeMode, "frame", frameIdx, "ms", time.Since(probeStart).Milliseconds(), "bytes", len(raw), "raw", preview)
+				events, err := decoder.decodeValid(raw)
+				if err != nil {
+					slog.Warn("WIRE13_PROBE decode_err", "mode", probeMode, "frame", frameIdx, "err", err)
+					return err
+				}
+				for _, event := range events {
+					if err := forward(event); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		} else {
+			streamErr = DecodeGenerateStream(source, decoder, forward)
+		}
+		if streamErr != nil {
+			finishRound(streamErr)
+			return streamErr
 		}
 		if err := decoder.End(); err != nil {
 			finishRound(err)
