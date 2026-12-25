@@ -254,7 +254,38 @@ func buildInteractionRequestWire(request GenerateRequest, model Model, defaults 
 	if model.Capabilities["music_route"] {
 		second = nil
 	}
-	return []any{streamFlag, second, taskFlag, interaction, nil, int64(1)}, binding, nil
+	wire := []any{streamFlag, second, taskFlag, interaction, nil, int64(1)}
+	if _, probeInteract := extractInteractProbeMode(request.System); probeInteract != "" {
+		wire = applyInteractProbeTarget(wire, probeInteract, "REQ")
+	}
+	return wire, binding, nil
+}
+
+func applyInteractProbeTarget(arr []any, spec string, target string) []any {
+	reflectPrefix := "REFLECT_" + target + ":"
+	setPrefix := "SET_" + target + ":"
+	if strings.HasPrefix(spec, reflectPrefix) {
+		if n, err := strconv.Atoi(strings.TrimPrefix(spec, reflectPrefix)); err == nil && n >= 1 && n <= 80 {
+			for len(arr) < n {
+				arr = append(arr, nil)
+			}
+			arr[n-1] = map[string]any{"__probe_bad__": 1}
+		}
+	} else if strings.HasPrefix(spec, setPrefix) {
+		rest := strings.TrimPrefix(spec, setPrefix)
+		if colon := strings.IndexByte(rest, ':'); colon > 0 {
+			if n, err := strconv.Atoi(rest[:colon]); err == nil && n >= 1 && n <= 80 {
+				var val any
+				if json.Unmarshal([]byte(rest[colon+1:]), &val) == nil {
+					for len(arr) < n {
+						arr = append(arr, nil)
+					}
+					arr[n-1] = val
+				}
+			}
+		}
+	}
+	return arr
 }
 
 // encodeModelInteraction 编码 ListModels field 79 kind == 2 模型目标的 Interaction 正文
@@ -374,20 +405,34 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 	}
 	if probeInteract != "" {
-		// 支持 F<N> (bool true) / F<N>_INT1 (int64 1) / RAW (不带 models/ 前缀)
-		for _, tok := range strings.Split(probeInteract, ",") {
-			tok = strings.TrimSpace(tok)
-			if strings.HasPrefix(tok, "F") {
-				intMode := strings.HasSuffix(tok, "_INT1")
-				numStr := strings.TrimSuffix(strings.TrimPrefix(tok, "F"), "_INT1")
-				if n, parseErr := strconv.Atoi(numStr); parseErr == nil && n >= 1 && n <= 64 {
-					for len(config) < n {
-						config = append(config, nil)
-					}
-					if intMode {
-						config[n-1] = int64(1)
-					} else {
-						config[n-1] = true
+		if strings.HasPrefix(probeInteract, "REFLECT_TC:") {
+			if n, parseErr := strconv.Atoi(strings.TrimPrefix(probeInteract, "REFLECT_TC:")); parseErr == nil && n >= 1 && n <= 20 {
+				tc := make([]any, n)
+				tc[n-1] = map[string]any{"__probe_bad__": 1}
+				config[4] = tc
+			}
+		} else if strings.HasPrefix(probeInteract, "SET_TC:") {
+			var val any
+			if json.Unmarshal([]byte(strings.TrimPrefix(probeInteract, "SET_TC:")), &val) == nil {
+				config[4] = val
+			}
+		} else {
+			config = applyInteractProbeTarget(config, probeInteract, "CFG")
+			// 支持 F<N> (bool true) / F<N>_INT1 (int64 1) / RAW (不带 models/ 前缀)
+			for _, tok := range strings.Split(probeInteract, ",") {
+				tok = strings.TrimSpace(tok)
+				if strings.HasPrefix(tok, "F") {
+					intMode := strings.HasSuffix(tok, "_INT1")
+					numStr := strings.TrimSuffix(strings.TrimPrefix(tok, "F"), "_INT1")
+					if n, parseErr := strconv.Atoi(numStr); parseErr == nil && n >= 1 && n <= 64 {
+						for len(config) < n {
+							config = append(config, nil)
+						}
+						if intMode {
+							config[n-1] = int64(1)
+						} else {
+							config[n-1] = true
+						}
 					}
 				}
 			}
@@ -498,6 +543,9 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	if len(formats) > 0 {
 		interaction[53] = []any{formats}
+	}
+	if probeInteract != "" {
+		interaction = applyInteractProbeTarget(interaction, probeInteract, "INT")
 	}
 	return trimWireNil(interaction), binding, nil
 }
